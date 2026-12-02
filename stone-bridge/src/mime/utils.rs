@@ -34,9 +34,9 @@ pub fn split_headers_body(content: &[u8]) -> Result<(&[u8], &[u8]), MimeError> {
 }
 
 /// Decodes RFC 2047 encoded-words in a header, e.g. "=?UTF-8?B?SGVsbG8=?= world".
-pub fn decode_mime_subject(subject: &str) -> String {
+pub fn decode_encoded_words(header: &str) -> String {
     let mut out = String::new();
-    let mut rest = subject;
+    let mut rest = header;
     let mut prev_was_word = false;
 
     while let Some(pos) = rest.find("=?") {
@@ -71,14 +71,30 @@ fn decode_word(s: &str) -> Option<(String, usize)> {
     let end = tail.find("?=")?;
     let text = &tail[..end];
 
-    let decoded = match enc {
-        "B" | "b" => decode_base64(text.as_bytes()).ok()?,
-        "Q" | "q" => decode_quoted_printable(text.replace('_', " ").as_bytes()).ok()?,
+    let bytes = match enc {
+        "B" | "b" => decode_base64_bytes(text.as_bytes()).ok()?,
+        "Q" | "q" => decode_quoted_printable_bytes(text.replace('_', " ").as_bytes()),
         _ => return None,
     };
+    let decoded = decode_charset(charset, &bytes);
 
     let consumed = 2 + charset.len() + 1 + enc.len() + 1 + end + 2;
     Some((decoded, consumed))
+}
+
+/// Converts encoded-word bytes to a String according to their charset label.
+/// An RFC 2231 language suffix (`UTF-8*en`) is ignored. Unsupported charsets
+/// fall back to lossy UTF-8.
+fn decode_charset(charset: &str, bytes: &[u8]) -> String {
+    let charset = charset.split('*').next().unwrap_or(charset);
+    if charset.eq_ignore_ascii_case("ISO-8859-1") {
+        // ISO-8859-1 maps every byte to the Unicode code point of the same value.
+        return bytes.iter().map(|&b| b as char).collect();
+    }
+    if !charset.eq_ignore_ascii_case("UTF-8") && !charset.eq_ignore_ascii_case("US-ASCII") {
+        log::warning!("Unsupported charset {} in encoded-word, decoding as UTF-8", charset);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// Splits a multipart body into its parts (RFC 2046 5.1.1).
@@ -170,12 +186,16 @@ pub fn normalize_cid(id: &str) -> &str {
 
 /// Decodes base64, ignoring the whitespace / line breaks used to wrap it.
 pub fn decode_base64(input: &[u8]) -> Result<String, MimeError> {
+    decode_base64_bytes(input).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+fn decode_base64_bytes(input: &[u8]) -> Result<Vec<u8>, MimeError> {
     let compact: Vec<u8> = input
         .iter()
         .copied()
         .filter(|c| !c.is_ascii_whitespace())
         .collect();
-    STANDARD.decode(compact).map_err(MimeError::Base64Error).map(|s| String::from_utf8_lossy(&s).into_owned())
+    STANDARD.decode(compact).map_err(MimeError::Base64Error)
 }
 
 pub fn clean_mime_base64(mime_base64: &str) -> String {
@@ -186,6 +206,13 @@ pub fn clean_mime_base64(mime_base64: &str) -> String {
 
 // FIXME does not handle soft breaks
 pub fn decode_quoted_printable(input: &[u8]) -> Result<String, MimeError> {
+    String::from_utf8(decode_quoted_printable_bytes(input)).map_err(|e| {
+        log::error!("{}", e);
+        MimeError::QuotedPrintableError
+    })
+}
+
+fn decode_quoted_printable_bytes(input: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(input.len());
     let mut i = 0;
 
@@ -229,10 +256,7 @@ pub fn decode_quoted_printable(input: &[u8]) -> Result<String, MimeError> {
         }
     }
 
-    String::from_utf8(bytes).map_err(|e| {
-        log::error!("{}", e);
-        MimeError::QuotedPrintableError
-    })
+    bytes
 }
 
 #[cfg(test)]
@@ -287,6 +311,28 @@ mod tests {
             decode_base64(b"!!!!"),
             Err(MimeError::Base64Error(_))
         ));
+    }
+
+    #[test]
+    fn encoded_words_decode_utf8_base64() {
+        assert_eq!(decode_encoded_words("=?UTF-8?B?TcO8bGxlcg==?="), "Müller");
+    }
+
+    #[test]
+    fn encoded_words_decode_iso_8859_1() {
+        assert_eq!(decode_encoded_words("=?ISO-8859-1?Q?M=FCller?="), "Müller");
+    }
+
+    #[test]
+    fn encoded_words_charset_is_case_insensitive() {
+        assert_eq!(decode_encoded_words("=?utf-8?q?J=C3=BCrgen?="), "Jürgen");
+        assert_eq!(decode_encoded_words("=?iso-8859-1?q?M=FCller?="), "Müller");
+    }
+
+    #[test]
+    fn encoded_words_unknown_charset_falls_back_to_lossy_utf8() {
+        assert_eq!(decode_encoded_words("=?X-UNKNOWN?Q?J=C3=BCrgen?="), "Jürgen");
+        assert_eq!(decode_encoded_words("=?X-UNKNOWN?Q?M=FCller?="), "M\u{FFFD}ller");
     }
 
     #[test]

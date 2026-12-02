@@ -3,7 +3,7 @@ pub(crate) mod utils;
 
 use crate::mime::MimeError::InvalidMime;
 use crate::mime::message::{ContentDisposition, ContentTransferEncoding, ContentType};
-use crate::mime::utils::{clean_mime_base64, decode_base64, decode_mime_subject, decode_quoted_printable, make_body, normalize_cid, split_colon, split_crlf, split_headers_body};
+use crate::mime::utils::{clean_mime_base64, decode_base64, decode_encoded_words, decode_quoted_printable, make_body, normalize_cid, split_colon, split_crlf, split_headers_body};
 use crate::smtp::parse_address_name;
 use core::str;
 use regex::{Captures, Regex};
@@ -309,6 +309,7 @@ impl MimeMessage {
             .get("from")
             .map(|h| h.get())
             .map(parse_address_name)
+            .map(|name| decode_encoded_words(&name))
     }
 
     pub fn recipient_name(&self) -> Option<String> {
@@ -317,6 +318,7 @@ impl MimeMessage {
             .get("to")
             .map(|h| h.get())
             .map(parse_address_name)
+            .map(|name| decode_encoded_words(&name))
     }
 
     fn make_parsed_mime_msg(
@@ -428,7 +430,7 @@ impl TryFrom<&[u8]> for ParsedMimeMessage {
         let message = MimeMessage::new(value)?;
         MimeMessage::make_parsed_mime_msg(&message.root, &mut parsed)?;
         parsed.inline_resources()?;
-        parsed.subject = message.subject().map(|s|decode_mime_subject(s.as_str()));
+        parsed.subject = message.subject().map(|s| decode_encoded_words(s.as_str()));
         parsed.sender_name = message.sender_name();
         parsed.recipient_name = message.recipient_name();
         Ok(parsed)
@@ -567,6 +569,14 @@ mod tests {
         parsed.recipient_name = msg.recipient_name();
         assert_eq!(parsed.sender_name.unwrap(), String::from("Vaultwarden"));
         assert_eq!(parsed.recipient_name.unwrap(), String::from(""));
+    }
+
+    #[test]
+    fn decodes_encoded_display_names() {
+        let mime = get_mime_data("encoded_display_name.txt");
+        let parsed = ParsedMimeMessage::try_from(mime.as_slice()).unwrap();
+        assert_eq!(parsed.sender_name.unwrap(), "Müller");
+        assert_eq!(parsed.recipient_name.unwrap(), "Jürgen");
     }
 
     #[test]
